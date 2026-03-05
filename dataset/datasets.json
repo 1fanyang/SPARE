@@ -1,0 +1,23 @@
+{
+  "datasets": {
+    "c4_en_shard00000": {
+        "type": "hf_file_json",
+        "repo_id": "allenai/c4",
+        "repo_type": "dataset",
+        "filename": "en/c4-train.00000-of-01024.json.gz",
+        "revision": "main",
+        "split": "train",
+        "save_subdir": "c4/en_shard00000",
+        "verify": true,
+        "preview_rows": 1
+    },
+    "evol_codealpaca_v1": {
+        "type": "hf",
+        "path": "theblackcat102/evol-codealpaca-v1",
+        "split": "train",
+        "save_subdir": "evol-codealpaca-v1",
+        "verify": true,
+        "preview_rows": 1
+    }
+  }
+}
