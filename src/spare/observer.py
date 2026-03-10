@@ -242,7 +242,9 @@ class MoETransformerObserver(BaseTransformerObserver):
 
     def _initialize_state(self, output: torch.Tensor, num_experts: int):
         # get device and shape info
-        output_hidden_states = output[0]
+        # output_hidden_states = output[0]
+        output_hidden_states = output[0] if isinstance(output, (tuple, list)) else output
+
         device = "cpu"
         hidden_dim = output_hidden_states.shape[-1]
         layer_state = {}
@@ -323,6 +325,82 @@ class MoETransformerObserver(BaseTransformerObserver):
         )
 
         return layer_state
+    
+    def _find_module_name(self, target_module: nn.Module) -> str:
+        for name, mod in self.model.named_modules():
+            if mod is target_module:
+                return name
+        raise RuntimeError(f"Could not find module name for {target_module.__class__.__name__}")
+
+
+    def _load_from_weights_map(self, owner_module: nn.Module, local_key: str, device: torch.device):
+        """
+        Load a real tensor from accelerate offload weights_map.
+
+        owner_module:
+            the module that actually owns the offloaded tensor, e.g. module.experts
+        local_key:
+            the parameter name relative to owner_module, e.g.
+            'gate_up_proj', 'down_proj', 'gate_up_proj_scale_inv', ...
+        """
+        hook = getattr(owner_module, "_hf_hook", None)
+        weights_map = getattr(hook, "weights_map", None) if hook is not None else None
+        if weights_map is None:
+            raise RuntimeError(
+                f"No weights_map found on owner module {self._find_module_name(owner_module)} "
+                f"({owner_module.__class__.__name__})."
+            )
+
+        owner_name = self._find_module_name(owner_module)
+
+        # Your dump shows accelerate stores full prefixed keys
+        candidate_keys = [
+            f"{owner_name}.{local_key}",
+            local_key,
+        ]
+
+        for key in candidate_keys:
+            try:
+                t = weights_map[key]
+                if t.device != device:
+                    t = t.to(device, non_blocking=True)
+                return t
+            except Exception:
+                pass
+
+        raise RuntimeError(
+            f"Could not find tensor for local_key={local_key} on owner "
+            f"{owner_name}. Tried keys: {candidate_keys}"
+        )
+
+
+    def _get_glm5_expert_tensors(self, experts_container: nn.Module, device: torch.device):        
+        """
+        Return the packed GLM5 expert tensors, loading from accelerate weights_map if needed.
+        """
+        if experts_container.gate_up_proj.device.type != "meta":
+            gate_up_all = experts_container.gate_up_proj
+            gate_up_scale_all = experts_container.gate_up_proj_scale_inv
+            down_all = experts_container.down_proj
+            down_scale_all = experts_container.down_proj_scale_inv
+
+            if gate_up_all.device != device:
+                gate_up_all = gate_up_all.to(device, non_blocking=True)
+            if gate_up_scale_all.device != device:
+                gate_up_scale_all = gate_up_scale_all.to(device, non_blocking=True)
+            if down_all.device != device:
+                down_all = down_all.to(device, non_blocking=True)
+            if down_scale_all.device != device:
+                down_scale_all = down_scale_all.to(device, non_blocking=True)
+
+            return gate_up_all, gate_up_scale_all, down_all, down_scale_all
+
+        # meta -> fetch real tensors from accelerate offload map
+        gate_up_all = self._load_from_weights_map(experts_container, "gate_up_proj", device)
+        gate_up_scale_all = self._load_from_weights_map(experts_container, "gate_up_proj_scale_inv", device)
+        down_all = self._load_from_weights_map(experts_container, "down_proj", device)
+        down_scale_all = self._load_from_weights_map(experts_container, "down_proj_scale_inv", device)
+        return gate_up_all, gate_up_scale_all, down_all, down_scale_all
 
     def _hook_factory(self, module: nn.Module, layer_number: int) -> callable:
         distance_fn = get_distance_fn("cosine") # always use cosine for online dist. metrics
@@ -336,42 +414,144 @@ class MoETransformerObserver(BaseTransformerObserver):
                 "does not have expected 'num_experts' or 'top_k' attributes. Check "
                 "HookConfig settings."
             )
+        
 
         @torch.no_grad()
         def _hook_fn(module, args, output):
-            if not len(output) >= 2:
-                raise ValueError(
-                    f"Expected output of module {module.__class__.__name__} at layer "
-                    f"{layer_number} to be a tuple of at least length 2, got {len(output)}."
-                )
+            # if not len(output) >= 2:
+            #     raise ValueError(
+            #         f"Expected output of module {module.__class__.__name__} at layer "
+            #         f"{layer_number} to be a tuple of at least length 2, got {len(output)}."
+            #     )
             input = args[0]  # (batch_size, seq_len, hidden_dim)
             device = input.device
+
+            # GLM5 / GlmMoeDsaMoE returns a tensor, not a tuple
+            if self.hook_config.fused_experts and module.__class__.__name__ == "GlmMoeDsaMoE":
+                pass
+            else:
+                if not isinstance(output, (tuple, list)) or len(output) < 2:
+                    raise ValueError(
+                        f"Expected output of module {module.__class__.__name__} at layer "
+                        f"{layer_number} to be a tuple/list of at least length 2, got type={type(output)}."
+                    )
+
             if layer_number not in self.state:
                 self.state[layer_number] = self._initialize_state(output, num_experts)
             batch_size, sequence_length, hidden_dim = input.shape
             flat_input = input.view(-1, hidden_dim)  # total_seq_len, hidden
-            activations = torch.zeros((num_experts, *flat_input.shape), device=device)
+            # activations = torch.zeros((num_experts, *flat_input.shape), device=device)
+            activations = None
 
             if self.hook_config.fused_experts:
-                _, router_scores = output  # (num_experts, total_tokens)
-                router_logits = module.router(flat_input)  # (total_tokens, num_experts)
-                _, selected_experts = torch.topk(router_logits, top_k, dim=-1)
-                selected_experts = selected_experts.to(device)
-                router_indices = (
-                    torch.arange(batch_size * sequence_length, device=device)
-                    .view(1, -1)
-                    .expand(router_scores.size(0), -1)
-                )
-                router_indices = router_indices.reshape(-1, 1).expand(-1, hidden_dim)
-                routed_in = torch.gather(
-                    input=flat_input,
-                    dim=0,
-                    index=router_indices,
-                ).to(device)
-                # we do not apply router_scores
-                # record unweighted activations for all experts
-                routed_out = module.experts(routed_in)
-                activations = routed_out.view(num_experts, *flat_input.shape)
+                if module.__class__.__name__ == "GlmMoeDsaMoE":
+                    # GLM5-style fused FP8 experts:
+                    # do NOT rely on patched forward outputs; compute router info here
+                    router_logits = module.gate(input)  # [batch, seq, num_experts] or [tokens, num_experts]
+                    router_logits_flat = router_logits.view(-1, num_experts)
+
+                    # use model-native routing instead of manual softmax/topk reconstruction
+                    selected_experts, selected_weights = module.route_tokens_to_experts(router_logits)
+                    selected_experts = selected_experts.view(-1, top_k).to(device)
+                    selected_weights = selected_weights.view(-1, top_k).to(device)
+
+                    experts_container = module.experts
+
+                    # only materialize full activations tensor if merge metrics are needed
+                    if not self.hook_config.record_pruning_metrics_only:
+                        activations = torch.zeros((num_experts, *flat_input.shape), device=device)
+                        for expert_idx in range(num_experts):
+                            topk_pos, token_idx = torch.where(selected_experts == expert_idx)
+                            if token_idx.numel() == 0:
+                                continue
+
+                            current_state = flat_input[token_idx]
+
+                            # IMPORTANT: use the model's FP8 linear helper
+                            gate_up = experts_container.linear(
+                                current_state,
+                                experts_container.gate_up_proj[expert_idx],
+                                experts_container.gate_up_proj_scale_inv[expert_idx],
+                            )
+                            gate, up = gate_up.chunk(2, dim=-1)
+
+                            current_hidden = experts_container.linear(
+                                F.silu(gate) * up,
+                                experts_container.down_proj[expert_idx],
+                                experts_container.down_proj_scale_inv[expert_idx],
+                            )
+                            activations[expert_idx, token_idx, :] = current_hidden.to(device)
+                    else:
+                        activations = None
+
+                elif output[1].shape[0] == num_experts:
+                    # Llama4-style: router_scores shape is (num_experts, total_tokens)
+                    _, router_scores = output
+                    router_logits = module.router(flat_input)  # (total_tokens, num_experts)
+                    _, selected_experts = torch.topk(router_logits, top_k, dim=-1)
+                    selected_experts = selected_experts.to(device)
+                    router_indices = (
+                        torch.arange(batch_size * sequence_length, device=device)
+                        .view(1, -1)
+                        .expand(router_scores.size(0), -1)
+                    )
+                    router_indices = router_indices.reshape(-1, 1).expand(-1, hidden_dim)
+                    routed_in = torch.gather(
+                        input=flat_input,
+                        dim=0,
+                        index=router_indices,
+                    ).to(device)
+                    routed_out = module.experts(routed_in)
+                    activations = routed_out.view(num_experts, *flat_input.shape)
+
+                else:
+                    raise NotImplementedError(
+                        f"Unsupported fused_experts module: {module.__class__.__name__}"
+                    )
+            
+                # if output[1].shape[0] == num_experts:
+                #     # Llama4-style: router_scores shape is (num_experts, total_tokens)
+                #     _, router_scores = output
+                #     router_logits = module.router(flat_input)  # (total_tokens, num_experts)
+                #     _, selected_experts = torch.topk(router_logits, top_k, dim=-1)
+                #     selected_experts = selected_experts.to(device)
+                #     router_indices = (
+                #         torch.arange(batch_size * sequence_length, device=device)
+                #         .view(1, -1)
+                #         .expand(router_scores.size(0), -1)
+                #     )
+                #     router_indices = router_indices.reshape(-1, 1).expand(-1, hidden_dim)
+                #     routed_in = torch.gather(
+                #         input=flat_input,
+                #         dim=0,
+                #         index=router_indices,
+                #     ).to(device)
+                #     # we do not apply router_scores
+                #     # record unweighted activations for all experts
+                #     routed_out = module.experts(routed_in)
+                #     activations = routed_out.view(num_experts, *flat_input.shape)
+                # else:
+                #     # GLM-5-style: router_logits shape is (total_tokens, num_experts)
+                #     import torch.nn.functional as F
+                #     _, router_logits = output
+                #     router_logits_flat = router_logits.view(-1, num_experts)
+                #     _, selected_experts = torch.topk(router_logits_flat, top_k, dim=-1)
+                #     selected_experts = selected_experts.to(device)
+                #     experts_container = module.experts
+                #     for expert_idx in range(num_experts):
+                #         gate_up_w = experts_container.gate_up_proj[expert_idx]
+                #         down_w = experts_container.down_proj[expert_idx]
+                #         if hasattr(experts_container, "gate_up_proj_scale_inv"):
+                #             scale = experts_container.gate_up_proj_scale_inv[expert_idx]
+                #             gate_up_w = gate_up_w.to(torch.bfloat16) * scale
+                #         if hasattr(experts_container, "down_proj_scale_inv"):
+                #             scale = experts_container.down_proj_scale_inv[expert_idx]
+                #             down_w = down_w.to(torch.bfloat16) * scale
+                #         gate_up_out = F.linear(flat_input.to(gate_up_w.dtype), gate_up_w)
+                #         gate, up = gate_up_out.chunk(2, dim=-1)
+                #         activations[expert_idx] = F.linear(
+                #             F.silu(gate) * up, down_w
+                #         ).to(device)
 
             else:  # loop based MoE execution
                 # ernie returns combined_output, combine_weights, router_loss, gate_logits
@@ -383,7 +563,7 @@ class MoETransformerObserver(BaseTransformerObserver):
                         device
                     )  # (num_experts, total_seq_len, hidden_dim)
 
-            del flat_input
+            # del flat_input
             num_tokens = batch_size * sequence_length
             num_tokens = torch.tensor(num_tokens, device="cpu", dtype=torch.long)
 
@@ -488,52 +668,189 @@ class MoETransformerObserver(BaseTransformerObserver):
             weighted_expert_frequency_sum = torch.zeros(
                 num_experts, device=device, dtype=torch.float64
             )
-            routing_weights = F.softmax(router_logits, dim=1, dtype=torch.float).to(
-                device
-            )  # tok, num_experts
+            # routing_weights = F.softmax(router_logits, dim=1, dtype=torch.float).to(
+            #     device
+            # )  # tok, num_experts
+            # prior_max_activations = self.state[layer_number]["max_activations"]
+            # # renormalize
+            # if self.hook_config.renormalize_router_weights:
+            #     topk_weights = torch.gather(
+            #         routing_weights,
+            #         1,
+            #         selected_experts,
+            #     )  # (total_tokens, top_k)
+            #     routing_weights = routing_weights / topk_weights.sum(
+            #         dim=-1, keepdim=True
+            #     )
+            #     routing_weights = torch.clamp(
+            #         routing_weights, min=torch.finfo(routing_weights.dtype).eps
+            #     )
+            #     # routing_weights = routing_weights.to(device)
             prior_max_activations = self.state[layer_number]["max_activations"]
-            # renormalize
-            if self.hook_config.renormalize_router_weights:
-                topk_weights = torch.gather(
-                    routing_weights,
-                    1,
-                    selected_experts,
-                )  # (total_tokens, top_k)
-                routing_weights = routing_weights / topk_weights.sum(
-                    dim=-1, keepdim=True
-                )
-                routing_weights = torch.clamp(
-                    routing_weights, min=torch.finfo(routing_weights.dtype).eps
-                )
-                # routing_weights = routing_weights.to(device)
 
-            for i in range(num_experts):
-                active_mask = (selected_experts == i).any(dim=-1).to(device)
-                if not active_mask.any():
-                    continue
-                active_router_weights = routing_weights[active_mask, i]
-                ean_norm = torch.linalg.norm(activations[i, active_mask, :], dim=-1)
-                ean_sum[i] = ean_norm.sum().to(device)
-                ean_mean[i] = ean_norm.mean().to(device)
-                weighted_expert_frequency_sum[i] = active_router_weights.sum().to(
-                    device
-                )
-                weighted_ean_sum[i] = (
-                    (ean_norm * active_router_weights).sum().to(device)
-                )
-                reap[i] = (
-                    (ean_norm * active_router_weights).mean().to(device)
-                )
+            if self.hook_config.fused_experts and module.__class__.__name__ == "GlmMoeDsaMoE":
+                # GLM5 path: selected_weights already matches the model's native routing
+                routing_weights = None
+            else:
+                routing_weights = F.softmax(router_logits, dim=1, dtype=torch.float).to(device)
 
-                # super experts
-                selected_activations = activations[i, active_mask, :]
-                selected_activations_max = selected_activations.max().to(device="cpu")
-                if selected_activations_max > prior_max_activations[i]:
-                    self.state[layer_number]["max_activations"][i] = (
-                        selected_activations_max
+                if self.hook_config.renormalize_router_weights:
+                    topk_weights = torch.gather(
+                        routing_weights,
+                        1,
+                        selected_experts,
+                    )  # (total_tokens, top_k)
+                    routing_weights = routing_weights / topk_weights.sum(
+                        dim=-1, keepdim=True
                     )
-                    prior_max_activations[i] = selected_activations_max
+                    routing_weights = torch.clamp(
+                        routing_weights, min=torch.finfo(routing_weights.dtype).eps
+                    )
 
+            # for i in range(num_experts):
+            #     active_mask = (selected_experts == i).any(dim=-1).to(device)
+            #     if not active_mask.any():
+            #         continue
+            #     active_router_weights = routing_weights[active_mask, i]
+            #     ean_norm = torch.linalg.norm(activations[i, active_mask, :], dim=-1)
+            #     ean_sum[i] = ean_norm.sum().to(device)
+            #     ean_mean[i] = ean_norm.mean().to(device)
+            #     weighted_expert_frequency_sum[i] = active_router_weights.sum().to(
+            #         device
+            #     )
+            #     weighted_ean_sum[i] = (
+            #         (ean_norm * active_router_weights).sum().to(device)
+            #     )
+            #     reap[i] = (
+            #         (ean_norm * active_router_weights).mean().to(device)
+            #     )
+
+            #     # super experts
+            #     selected_activations = activations[i, active_mask, :]
+            #     selected_activations_max = selected_activations.max().to(device="cpu")
+            #     if selected_activations_max > prior_max_activations[i]:
+            #         self.state[layer_number]["max_activations"][i] = (
+            #             selected_activations_max
+            #         )
+            #         prior_max_activations[i] = selected_activations_max
+            for i in range(num_experts):
+                if self.hook_config.fused_experts and module.__class__.__name__ == "GlmMoeDsaMoE":
+                    # topk_pos, token_idx = torch.where(selected_experts == i)
+                    token_idx, topk_pos = torch.where(selected_experts == i)
+                    assert selected_experts.shape == selected_weights.shape
+                    assert selected_experts.shape[1] == top_k
+                    if token_idx.numel() == 0:
+                        continue
+                    assert token_idx.max().item() < selected_weights.shape[0]
+                    assert topk_pos.max().item() < selected_weights.shape[1]
+
+                    if token_idx.numel() == 0:
+                        continue
+
+                    # current_state = flat_input[token_idx]
+                    # experts_container = module.experts
+
+                    # gate_up = experts_container.linear(
+                    #     current_state,
+                    #     experts_container.gate_up_proj[i],
+                    #     experts_container.gate_up_proj_scale_inv[i],
+                    # )
+                    # gate, up = gate_up.chunk(2, dim=-1)
+
+                    # current_hidden = experts_container.linear(
+                    #     F.silu(gate) * up,
+                    #     experts_container.down_proj[i],
+                    #     experts_container.down_proj_scale_inv[i],
+                    # )
+
+
+                    # current_state = flat_input[token_idx].contiguous()
+                    # experts_container = module.experts
+
+                    # gate_up_w = experts_container.gate_up_proj[i]
+                    # gate_up_s = experts_container.gate_up_proj_scale_inv[i]
+                    # down_w = experts_container.down_proj[i]
+                    # down_s = experts_container.down_proj_scale_inv[i]
+
+                    # print(
+                    #     f"[layer {layer_number} expert {i}] "
+                    #     f"current_state.device={current_state.device}, "
+                    #     f"gate_up_w.device={experts_container.gate_up_proj[i].device}, "
+                    #     f"gate_up_s.device={experts_container.gate_up_proj_scale_inv[i].device}, "
+                    #     f"down_w.device={experts_container.down_proj[i].device}, "
+                    #     f"down_s.device={experts_container.down_proj_scale_inv[i].device}"
+                    # )
+
+                    # # accelerate / offload 下，hook 执行时这些 tensor 可能已经回到 CPU
+                    # if gate_up_w.device != current_state.device:
+                    #     gate_up_w = gate_up_w.to(current_state.device, non_blocking=True)
+                    # if gate_up_s.device != current_state.device:
+                    #     gate_up_s = gate_up_s.to(current_state.device, non_blocking=True)
+                    # if down_w.device != current_state.device:
+                    #     down_w = down_w.to(current_state.device, non_blocking=True)
+                    # if down_s.device != current_state.device:
+                    #     down_s = down_s.to(current_state.device, non_blocking=True)
+                    
+                    current_state = flat_input[token_idx].contiguous()
+                    experts_container = module.experts
+
+                    # load packed expert tensors once, including meta/offload case
+                    if "glm5_gate_up_all" not in locals():
+                        glm5_gate_up_all, glm5_gate_up_scale_all, glm5_down_all, glm5_down_scale_all = \
+                            self._get_glm5_expert_tensors(experts_container, current_state.device)
+                    gate_up_w = glm5_gate_up_all[i]
+                    gate_up_s = glm5_gate_up_scale_all[i]
+                    down_w = glm5_down_all[i]
+                    down_s = glm5_down_scale_all[i]
+
+
+                    gate_up = experts_container.linear(
+                        current_state,
+                        gate_up_w,
+                        gate_up_s,
+                    )
+                    gate, up = gate_up.chunk(2, dim=-1)
+
+                    current_hidden = experts_container.linear(
+                        F.silu(gate) * up,
+                        down_w,
+                        down_s,
+                    )
+
+                    active_router_weights = selected_weights[token_idx, topk_pos].to(current_hidden.dtype)
+                    ean_norm = torch.linalg.norm(current_hidden, dim=-1)
+
+                    ean_sum[i] = ean_norm.sum().to(device)
+                    ean_mean[i] = ean_norm.mean().to(device)
+                    weighted_expert_frequency_sum[i] = active_router_weights.sum().to(device)
+                    weighted_ean_sum[i] = (ean_norm * active_router_weights).sum().to(device)
+                    reap[i] = (ean_norm * active_router_weights).mean().to(device)
+
+                    selected_activations_max = current_hidden.max().to(device="cpu")
+                    if selected_activations_max > prior_max_activations[i]:
+                        self.state[layer_number]["max_activations"][i] = selected_activations_max
+                        prior_max_activations[i] = selected_activations_max
+
+
+                else:
+                    active_mask = (selected_experts == i).any(dim=-1).to(device)
+                    if not active_mask.any():
+                        continue
+
+                    active_router_weights = routing_weights[active_mask, i]
+                    ean_norm = torch.linalg.norm(activations[i, active_mask, :], dim=-1)
+
+                    ean_sum[i] = ean_norm.sum().to(device)
+                    ean_mean[i] = ean_norm.mean().to(device)
+                    weighted_expert_frequency_sum[i] = active_router_weights.sum().to(device)
+                    weighted_ean_sum[i] = (ean_norm * active_router_weights).sum().to(device)
+                    reap[i] = (ean_norm * active_router_weights).mean().to(device)
+
+                    selected_activations = activations[i, active_mask, :]
+                    selected_activations_max = selected_activations.max().to(device="cpu")
+                    if selected_activations_max > prior_max_activations[i]:
+                        self.state[layer_number]["max_activations"][i] = selected_activations_max
+                        prior_max_activations[i] = selected_activations_max
             # ean
             self.state[layer_number]["ean_sum"] += ean_sum.to(device="cpu")
             self.state[layer_number]["ean_mean"].update(ean_mean, expert_frequency)
@@ -553,8 +870,18 @@ class MoETransformerObserver(BaseTransformerObserver):
             )
 
             # --- CLEAN UP -------------------------------------------------------------
+            for name in [
+                "glm5_gate_up_all",
+                "glm5_gate_up_scale_all",
+                "glm5_down_all",
+                "glm5_down_scale_all",
+            ]:
+                if name in locals():
+                    del locals()[name]
+
             del (
                 activations,
+                flat_input,
                 selected_experts,
                 router_logits,
                 expert_frequency,
@@ -614,6 +941,14 @@ class Glm44MoEObserverHookConfig(MoETransformerObserverConfig):
     fused_experts: bool = False
 
 
+@dataclass
+class GlmMoeDsaMoEObserverHookConfig(MoETransformerObserverConfig):
+    module_class_name_to_hook_regex: Optional[str] = "GlmMoeDsaMoE"
+    num_experts_attr_name: str = "n_routed_experts"   # direct attr on GlmMoeDsaMoE
+    top_k_attr_name: str = "top_k"                    # direct attr on GlmMoeDsaMoE
+    fused_experts: bool = True
+
+
 OBSERVER_CONFIG_REGISTRY = {
     "Qwen3MoeForCausalLM": Qwen3MoEObserverHookConfig,
     "NonUniformQwen3MoeForCausalLM": Qwen3MoEObserverHookConfig,
@@ -623,4 +958,5 @@ OBSERVER_CONFIG_REGISTRY = {
     "Ernie4_5_MoEForCausalLM": Ernie4_5MoEObserverHookConfig,
     "Ernie4_5_MoeForCausalLM": Ernie4_5MoEObserverHookConfig,
     "Glm4MoeForCausalLM": Glm44MoEObserverHookConfig,
+    "GlmMoeDsaForCausalLM": GlmMoeDsaMoEObserverHookConfig,
 }

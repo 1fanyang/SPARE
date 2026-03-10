@@ -496,6 +496,29 @@ def save_layerwise_allocation(
     logger.info(f"Layerwise allocation saved to {output_path}")
 
 
+def _patch_glm5_moe_forward():
+    """Patch GlmMoeDsaMoE.forward to return (hidden_states, router_logits) tuple.
+    Required for the observer hook which expects len(output) >= 2.
+    """
+    try:
+        from transformers.models.glm_moe_dsa.modeling_glm_moe_dsa import GlmMoeDsaMoE
+    except ImportError:
+        return  # model not installed, skip
+
+    def patched_forward(self, hidden_states):
+        residuals = hidden_states
+        orig_shape = hidden_states.shape
+        router_logits = self.gate(hidden_states)
+        topk_indices, topk_weights = self.route_tokens_to_experts(router_logits)
+        hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
+        hidden_states = self.experts(hidden_states, topk_indices, topk_weights).view(*orig_shape)
+        hidden_states = hidden_states + self.shared_experts(residuals)
+        return hidden_states, router_logits  # tuple for observer hook
+
+    GlmMoeDsaMoE.forward = patched_forward
+    logger.info("Patched GlmMoeDsaMoE.forward to return (hidden_states, router_logits) tuple.")
+
+
 def main():
     parser = HfArgumentParser(
         (
@@ -515,6 +538,9 @@ def main():
         raise ValueError("Only one of perserve_super_experts or perserve_outliers can be set to True.")
     set_seed(reap_args.seed)
     results_dir = create_results_directory(model_args.model_name, ds_args.dataset_name)
+
+    # patch GLM-5 MoE forward if applicable
+    _patch_glm5_moe_forward()
 
     # get local patched model if req'd
     model_name = patched_model_map(model_args.model_name)

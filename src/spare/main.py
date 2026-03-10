@@ -113,7 +113,13 @@ def record_activations(
                 f"Combined dataset requested but no pre-recorded data found at {f_name}"
             )
     try:
-        if ds_args.dataset_name == "allenai/c4":
+        local_path = getattr(ds_args, "local_dataset_path", None)
+        if local_path:
+            from datasets import load_from_disk, DatasetDict
+            raw_ds = load_from_disk(local_path)
+            if isinstance(raw_ds, DatasetDict):
+                raw_ds = raw_ds[ds_args.split]
+        elif ds_args.dataset_name == "allenai/c4":
             file_url = "https://huggingface.co/datasets/allenai/c4/resolve/main/en/c4-train.00000-of-01024.json.gz"
             c4_single_file_dataset = load_dataset(
                 "json", data_files={"train": file_url}, split="train", streaming=False

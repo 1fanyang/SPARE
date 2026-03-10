@@ -18,6 +18,63 @@
         "save_subdir": "evol-codealpaca-v1",
         "verify": true,
         "preview_rows": 1
+    },
+    "livecodebench_v3": {
+        "type": "hf",
+        "path": "livecodebench/code_generation",
+        "name": "default",
+        "split": "test",
+        "save_subdir": "livecodebench/v3",
+        "verify": true,
+        "preview_rows": 3
+    },
+    "kernelbench_level1": {
+        "type": "hf",
+        "path": "ScalingIntelligence/KernelBench",
+        "split": "level_1",
+        "save_subdir": "kernelbench/level1",
+        "verify": true,
+        "preview_rows": 1
+    },
+    "kernelbench_level2": {
+        "type": "hf",
+        "path": "ScalingIntelligence/KernelBench",
+        "split": "level_2",
+        "save_subdir": "kernelbench/level2",
+        "verify": true,
+        "preview_rows": 1
+    },
+    "kernelbench_level3": {
+        "type": "hf",
+        "path": "ScalingIntelligence/KernelBench",
+        "split": "level_3",
+        "save_subdir": "kernelbench/level3",
+        "verify": true,
+        "preview_rows": 1
+    },
+    "kernelbench_level4": {
+        "type": "hf",
+        "path": "ScalingIntelligence/KernelBench",
+        "split": "level_4",
+        "save_subdir": "kernelbench/level4",
+        "verify": true,
+        "preview_rows": 1
+    },
+    "tritonbench_g": {
+        "type": "hf",
+        "path": "LiShangZ/TritonBench-G",
+        "split": "train",
+        "save_subdir": "tritonbench/G",
+        "verify": true,
+        "preview_rows": 1
+    },
+    "tritonbench_t": {
+        "type": "hf",
+        "path": "LiShangZ/TritonBench-T",
+        "split": "train",
+        "save_subdir": "tritonbench/T",
+        "verify": true,
+        "preview_rows": 1
     }
   }
 }

@@ -94,6 +94,15 @@ class DatasetArgs:
     shuffle: bool = field(
         default=True, metadata={"help": "Whether to shuffle the dataset."}
     )
+    local_dataset_path: str | None = field(
+        default=None,
+        metadata={
+            "help": (
+                "Path to a local dataset saved with Dataset.save_to_disk(). "
+                "If provided, load_from_disk() is used instead of load_dataset()."
+            )
+        },
+    )
     # for SFT only
     dataset_test_split: str = field(default="test", metadata={"help": "Dataset split to use for evaluation."})
 
