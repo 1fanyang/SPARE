@@ -324,6 +324,17 @@ class MoETransformerObserver(BaseTransformerObserver):
             (num_experts,), device=device, dtype=torch.float32, requires_grad=False
         )
 
+        # Layer-level information metrics (per-layer scalars)
+        layer_state["router_entropy"] = OnlineStatsTracker(
+            shape=(1,), count_shape=1, device=device, dtype=torch.float32,
+        )
+        layer_state["topk_entropy"] = OnlineStatsTracker(
+            shape=(1,), count_shape=1, device=device, dtype=torch.float32,
+        )
+        layer_state["layer_io_cosine_sim"] = OnlineStatsTracker(
+            shape=(1,), count_shape=1, device=device, dtype=torch.float32,
+        )
+
         return layer_state
     
     def _find_module_name(self, target_module: nn.Module) -> str:
@@ -864,10 +875,41 @@ class MoETransformerObserver(BaseTransformerObserver):
             )
 
             # weighted_expert_frequency_sum
-            
+
             self.state[layer_number]["weighted_expert_frequency_sum"] += (
                 weighted_expert_frequency_sum.to(device="cpu")
             )
+
+            # --- Layer-level information metrics ---
+            EPS = torch.finfo(torch.float32).eps
+
+            # Unified: get full routing probability distribution [T, N]
+            if routing_weights is None:
+                # GLM5: routing_weights was not computed; recompute from router_logits_flat
+                full_probs = F.softmax(router_logits_flat.float(), dim=-1)
+                topk_probs = torch.gather(full_probs, 1, selected_experts)   # [T, K]
+            else:
+                full_probs = routing_weights.float()                          # already softmax [T, N]
+                topk_probs = torch.gather(full_probs, 1, selected_experts)   # [T, K]
+
+            # 1. router_entropy: Shannon entropy of full routing distribution, averaged over tokens
+            r_entropy = -(full_probs * torch.log(full_probs + EPS)).sum(dim=-1)  # [T]
+            router_entropy_val = r_entropy.mean().unsqueeze(0).to("cpu")          # (1,)
+            self.state[layer_number]["router_entropy"].update(router_entropy_val, num_tokens)
+
+            # 2. topk_entropy: entropy of re-normalized top-k routing weights
+            topk_probs_norm = topk_probs / (topk_probs.sum(dim=-1, keepdim=True) + EPS)  # [T, K]
+            tk_entropy = -(topk_probs_norm * torch.log(topk_probs_norm + EPS)).sum(dim=-1)  # [T]
+            topk_entropy_val = tk_entropy.mean().unsqueeze(0).to("cpu")                     # (1,)
+            self.state[layer_number]["topk_entropy"].update(topk_entropy_val, num_tokens)
+
+            # 3. layer_io_cosine_sim: cosine similarity between layer input and
+            #    output hidden states *after* residual connection (input + MoE(input))
+            output_hidden = output[0] if isinstance(output, (tuple, list)) else output
+            output_with_residual = (flat_input + output_hidden.view(-1, hidden_dim)).float()
+            cos_sim = F.cosine_similarity(flat_input.float(), output_with_residual, dim=-1)  # [T]
+            io_cos_sim_val = cos_sim.mean().unsqueeze(0).to("cpu")                            # (1,)
+            self.state[layer_number]["layer_io_cosine_sim"].update(io_cos_sim_val, num_tokens)
 
             # --- CLEAN UP -------------------------------------------------------------
             for name in [

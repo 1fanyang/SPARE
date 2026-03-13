@@ -2,6 +2,7 @@ import os, torch
 from transformers import AutoTokenizer, AutoModelForCausalLM
 
 MODEL_PATH = "/home/admin/yyf/ckpts/GLM-5-FP8"
+MODEL_PATH = "/home/admin/yyf/ckpts/GLM-5-FP8-pruned-spare_E128"
 
 tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH, trust_remote_code=True, local_files_only=True)
 model = AutoModelForCausalLM.from_pretrained(

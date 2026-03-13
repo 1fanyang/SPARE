@@ -15,7 +15,7 @@ DATASET = "evol-codealpaca-v1"            # "c4" or "evol-codealpaca-v1"
 N_SAMPLES = 1024           # number of packed calibration sequences
 MAX_SEQ_LEN = 2048        # token sequence length per sample
 
-OUTPUT_FILE = f"observer_glm5_fp8_{DATASET}.pt"
+OUTPUT_FILE = f"observer_glm5_fp8_{DATASET}_spare.pt"
 
 
 DATASET_LOCAL_PATHS = {
